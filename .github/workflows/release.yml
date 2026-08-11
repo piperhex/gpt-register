@@ -1,0 +1,380 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag, for example v0.1.0
+        required: true
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      prerelease: ${{ steps.release.outputs.prerelease }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Verify tag and project versions
+        id: release
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Release tag must use the form vX.Y.Z or a valid pre-release/build suffix."
+            exit 1
+          fi
+
+          if ! git show-ref --verify --quiet "refs/tags/$TAG_NAME"; then
+            echo "::error::The requested ref is not an existing Git tag: $TAG_NAME"
+            exit 1
+          fi
+
+          node scripts/verify-release-version.mjs "$TAG_NAME"
+
+          version="${TAG_NAME#v}"
+          semantic_core="${version%%+*}"
+          prerelease=false
+          if [[ "$semantic_core" == *-* ]]; then
+            prerelease=true
+          fi
+
+          echo "tag=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+  create-release:
+    name: Create or find draft release
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.release.outputs.result }}
+    steps:
+      - name: Create or find release
+        id: release
+        uses: actions/github-script@v9
+        env:
+          TAG_NAME: ${{ needs.validate.outputs.tag }}
+          RELEASE_NAME: GPT Free Register ${{ needs.validate.outputs.tag }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          result-encoding: string
+          script: |
+            const { owner, repo } = context.repo;
+            const tag = process.env.TAG_NAME;
+            const boilerplate = "Windows and macOS installation packages are attached below. SHA256SUMS.txt contains their checksums.";
+
+            try {
+              const { data: release } = await github.rest.repos.getReleaseByTag({
+                owner,
+                repo,
+                tag,
+              });
+              const update = {};
+              if (release.name !== process.env.RELEASE_NAME) {
+                update.name = process.env.RELEASE_NAME;
+              }
+              if (release.prerelease !== (process.env.PRERELEASE === "true")) {
+                update.prerelease = process.env.PRERELEASE === "true";
+              }
+              if (!release.body?.trim() || release.body.trim() === boilerplate) {
+                const { data: notes } = await github.rest.repos.generateReleaseNotes({
+                  owner,
+                  repo,
+                  tag_name: tag,
+                });
+                update.body = `${boilerplate}\n\n${notes.body}`;
+              }
+              if (Object.keys(update).length > 0) {
+                await github.rest.repos.updateRelease({
+                  owner,
+                  repo,
+                  release_id: release.id,
+                  ...update,
+                });
+              }
+              core.info(`Using existing release ${release.id} for ${tag}.`);
+              return release.id.toString();
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+
+            const { data: release } = await github.rest.repos.createRelease({
+              owner,
+              repo,
+              tag_name: tag,
+              name: process.env.RELEASE_NAME,
+              body: boilerplate,
+              draft: true,
+              prerelease: process.env.PRERELEASE === "true",
+              generate_release_notes: true,
+            });
+            core.info(`Created draft release ${release.id} for ${tag}.`);
+            return release.id.toString();
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs:
+      - validate
+      - create-release
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: windows-x64
+            bundle_kind: windows
+          - name: macOS Apple Silicon
+            runner: macos-15
+            target: aarch64-apple-darwin
+            artifact: macos-arm64
+            bundle_kind: macos
+          - name: macOS Intel
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact: macos-x64
+            bundle_kind: macos
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.16.0
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-build.txt
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+          shared-key: release-${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install sidecar dependencies
+        run: python -m pip install -r backend/requirements-build.txt
+
+      - name: Verify release version
+        run: pnpm release:verify ${{ needs.validate.outputs.tag }}
+
+      - name: Lint frontend
+        run: pnpm lint
+
+      - name: Test frontend
+        run: pnpm test
+
+      - name: Build frontend
+        run: pnpm build
+
+      - name: Test backend settings schema
+        run: python -m unittest discover -s backend/tests -v
+
+      - name: Test Rust application
+        working-directory: src-tauri
+        run: cargo test --target ${{ matrix.target }}
+
+      - name: Build platform sidecars
+        run: pnpm sidecar:build
+        env:
+          TAURI_TARGET_TRIPLE: ${{ matrix.target }}
+
+      - name: Smoke-test platform sidecars
+        run: pnpm sidecar:smoke
+        env:
+          TAURI_TARGET_TRIPLE: ${{ matrix.target }}
+
+      - name: Build Tauri bundles
+        run: pnpm tauri build --target ${{ matrix.target }} --config src-tauri/tauri.bundle.conf.json
+
+      - name: Stage release packages
+        shell: python
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          BUNDLE_KIND: ${{ matrix.bundle_kind }}
+          ARTIFACT_PLATFORM: ${{ matrix.artifact }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          from pathlib import Path
+          import os
+          import shutil
+
+          bundle_root = Path("src-tauri") / "target" / os.environ["TARGET_TRIPLE"] / "release" / "bundle"
+          output = Path("release-assets")
+          output.mkdir(parents=True, exist_ok=True)
+          version = os.environ["RELEASE_VERSION"]
+          platform = os.environ["ARTIFACT_PLATFORM"]
+
+          if os.environ["BUNDLE_KIND"] == "windows":
+              packages = [
+                  (list((bundle_root / "msi").glob("*.msi")), f"GPT-Free-Register_{version}_{platform}.msi"),
+                  (list((bundle_root / "nsis").glob("*.exe")), f"GPT-Free-Register_{version}_{platform}-setup.exe"),
+              ]
+          else:
+              packages = [
+                  (list((bundle_root / "dmg").glob("*.dmg")), f"GPT-Free-Register_{version}_{platform}.dmg"),
+              ]
+
+          for matches, destination in packages:
+              if len(matches) != 1:
+                  found = ", ".join(str(path) for path in matches) or "none"
+                  raise SystemExit(f"Expected exactly one package for {destination}; found: {found}")
+              shutil.copy2(matches[0], output / destination)
+              print(f"Staged {output / destination}")
+
+      - name: Upload platform packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-platform-${{ matrix.artifact }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  publish-release:
+    name: Verify and publish GitHub Release
+    needs:
+      - validate
+      - create-release
+      - build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download platform packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-platform-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify package set and generate checksums
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          expected=(
+            "GPT-Free-Register_${RELEASE_VERSION}_windows-x64.msi"
+            "GPT-Free-Register_${RELEASE_VERSION}_windows-x64-setup.exe"
+            "GPT-Free-Register_${RELEASE_VERSION}_macos-arm64.dmg"
+            "GPT-Free-Register_${RELEASE_VERSION}_macos-x64.dmg"
+          )
+
+          mapfile -t actual < <(find release-assets -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+          mapfile -t wanted < <(printf '%s\n' "${expected[@]}" | LC_ALL=C sort)
+          if [[ "${actual[*]}" != "${wanted[*]}" ]]; then
+            echo "::error::Release package set is incomplete or contains unexpected files."
+            printf 'Expected:\n  %s\n' "${wanted[@]}"
+            printf 'Actual:\n  %s\n' "${actual[@]}"
+            exit 1
+          fi
+
+          (
+            cd release-assets
+            printf '%s\n' "${expected[@]}" | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+
+      - name: Upload verified release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ needs.validate.outputs.tag }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+      - name: Upload packages to draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.validate.outputs.tag }}
+        run: gh release upload "$TAG_NAME" release-assets/* --clobber
+
+      - name: Publish release
+        uses: actions/github-script@v9
+        env:
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { owner, repo } = context.repo;
+            const releaseId = Number(process.env.RELEASE_ID);
+            const { data: release } = await github.rest.repos.getRelease({
+              owner,
+              repo,
+              release_id: releaseId,
+            });
+
+            if (!release.draft) {
+              core.info(`Release ${releaseId} is already published.`);
+              return;
+            }
+
+            await github.rest.repos.updateRelease({
+              owner,
+              repo,
+              release_id: releaseId,
+              draft: false,
+            });
+            core.info(`Published release ${releaseId}.`);

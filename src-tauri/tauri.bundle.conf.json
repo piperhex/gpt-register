@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "externalBin": [
+      "binaries/gpt-free-register-backend",
+      "binaries/node-runtime"
+    ]
+  }
+}
