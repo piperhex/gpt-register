@@ -93,12 +93,20 @@ jobs:
             const tag = process.env.TAG_NAME;
             const boilerplate = "Windows and macOS installation packages are attached below. SHA256SUMS.txt contains their checksums.";
 
-            try {
-              const { data: release } = await github.rest.repos.getReleaseByTag({
+            const releases = await github.paginate(
+              github.rest.repos.listReleases,
+              {
                 owner,
                 repo,
-                tag,
-              });
+                per_page: 100,
+              },
+            );
+            const existingRelease = releases.find(
+              (candidate) => candidate.tag_name === tag,
+            );
+
+            if (existingRelease) {
+              const release = existingRelease;
               const update = {};
               if (release.name !== process.env.RELEASE_NAME) {
                 update.name = process.env.RELEASE_NAME;
@@ -124,8 +132,6 @@ jobs:
               }
               core.info(`Using existing release ${release.id} for ${tag}.`);
               return release.id.toString();
-            } catch (error) {
-              if (error.status !== 404) throw error;
             }
 
             const { data: release } = await github.rest.repos.createRelease({
@@ -348,6 +354,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG_NAME: ${{ needs.validate.outputs.tag }}
         run: gh release upload "$TAG_NAME" release-assets/* --clobber
 
