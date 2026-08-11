@@ -1,7 +1,7 @@
 {
   "name": "gpt-free-register",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Tauri desktop client for GPT Free Register on Windows and macOS",
   "license": "MIT",
   "packageManager": "pnpm@11.16.0",
